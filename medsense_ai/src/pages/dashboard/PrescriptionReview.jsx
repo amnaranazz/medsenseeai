@@ -1,0 +1,1306 @@
+import React, { useState, useMemo, useRef, useEffect } from 'react'
+import { motion, AnimatePresence, useAnimation } from 'framer-motion'
+import {
+  ArrowLeft, Upload, Download, SlidersHorizontal, Search,
+  Eye, X, Pill, AlertTriangle, ChevronLeft, ChevronRight,
+  Plus, Trash2, ShieldAlert, RefreshCw, MessageSquare,
+  MessageSquarePlus, CheckCircle, Flag, XCircle, AlertCircle, Info, FileX
+} from 'lucide-react'
+
+// Common components to import
+import StatusBadge from '../../components/common/StatusBadge'
+import ConfidenceBar from '../../components/common/ConfidenceBar'
+import { normalizePercent } from '../../utils/ocrConfidence'
+import RichTextNote from '../../components/common/RichTextNote'
+import ImageViewer from '../../components/common/ImageViewer'
+import Pagination from '../../components/common/Pagination'
+import SeverityBadge from '../../components/common/SeverityBadge'
+import { useToast } from '../../hooks/useToast'
+import { formatDate, formatTimeAgo } from '../../utils/formatters'
+import api from '../../services/api'
+import PrescriptionDdiContext, { needsManualReview } from './PrescriptionDdiContext'
+
+import {
+  MedicineEvidence,
+  RawOcrBlock,
+  buildEvidenceMap,
+} from './PrescriptionEvidence'
+
+// Live records are loaded from the backend.
+const mockPrescriptions = []
+// Live pharmacist prescription service.
+// Authentication is handled by the shared api.js interceptor.
+
+function normalizeLivePrescription(row = {}) {
+  const medicines = Array.isArray(row.medicines)
+    ? row.medicines.map((medicine, index) => ({
+        id:
+          medicine?.id ||
+          `medicine-${index + 1}`,
+
+        name:
+          medicine?.name ||
+          '',
+
+        genericName:
+          medicine?.genericName ||
+          '',
+
+        dosage:
+          medicine?.dosage ||
+          '',
+
+        frequency:
+          medicine?.frequency ||
+          '',
+
+        confidence:
+          medicine?.confidence ??
+          null,
+      }))
+    : []
+
+  return {
+    ...row,
+
+    id:
+      row.id ||
+      `RX-${String(
+        row.prescriptionId || ''
+      ).padStart(4, '0')}`,
+
+    patientName:
+      row.patientName ||
+      `Customer ${row.patientId || ''}`,
+
+    patientId:
+      String(
+        row.patientId || ''
+      ),
+
+    uploadDate:
+      row.uploadDate ||
+      new Date().toISOString(),
+
+    medicineCount:
+      medicines.length,
+
+    // null stays null: an unknown OCR confidence is not 0%.
+    confidence:
+      normalizePercent(
+        row.confidence
+      ),
+
+    status:
+      row.status ||
+      'pending',
+
+    medicines,
+
+    evidence:
+      buildEvidenceMap(
+        row.medicines
+      ),
+
+    imageUrl:
+      row.imageUrl ||
+      null,
+
+    rawOcrText:
+      row.rawOcrText ||
+      '',
+  }
+}
+
+function prescriptionIdFrom(value) {
+  if (
+    value &&
+    typeof value === 'object' &&
+    value.prescriptionId
+  ) {
+    return value.prescriptionId
+  }
+
+  const text =
+    String(value || '')
+
+  const numeric =
+    Number(
+      text.replace(
+        /^RX-/i,
+        ''
+      )
+    )
+
+  if (
+    !Number.isInteger(numeric) ||
+    numeric <= 0
+  ) {
+    throw new Error(
+      'Invalid prescription identifier.'
+    )
+  }
+
+  return numeric
+}
+
+const prescriptionService = {
+  list: async () => {
+    const response =
+      await api.get(
+        '/prescriptions/pharmacist/review'
+      )
+
+    const summaries =
+      Array.isArray(
+        response?.data?.data
+      )
+        ? response.data.data
+        : []
+
+    // The list is cheap summaries only. The detail (original image, OCR text, customer selections and the DDI
+    // context, which triggers a DDI check) is fetched per prescription when it is opened - see `detail` below.
+    return summaries.map(normalizeLivePrescription)
+  },
+
+  detail: async (prescriptionId) => {
+    const response =
+      await api.get(
+        `/prescriptions/pharmacist/review/${prescriptionIdFrom(prescriptionId)}`
+      )
+
+    const data = response?.data?.data
+
+    if (!data || typeof data !== 'object') {
+      throw new Error('Prescription detail response was empty')
+    }
+
+    return normalizeLivePrescription(data)
+  },
+
+  approve: async (
+    prescriptionId,
+    payload = {}
+  ) => {
+    const id =
+      prescriptionIdFrom(
+        prescriptionId
+      )
+
+    const response =
+      await api.patch(
+        `/prescriptions/pharmacist/review/${id}`,
+        {
+          status: 'approved',
+          medicines:
+            payload.medicines || [],
+          note:
+            payload.note || '',
+          ddiAcknowledged:
+            payload.ddiAcknowledged === true,
+        }
+      )
+
+    return normalizeLivePrescription(
+      response?.data?.data || {}
+    )
+  },
+
+  flag: async (
+    prescriptionId,
+    payload = {}
+  ) => {
+    const id =
+      prescriptionIdFrom(
+        prescriptionId
+      )
+
+    const response =
+      await api.patch(
+        `/prescriptions/pharmacist/review/${id}`,
+        {
+          status: 'flagged',
+          medicines:
+            payload.medicines || [],
+          note:
+            payload.note || '',
+        }
+      )
+
+    return normalizeLivePrescription(
+      response?.data?.data || {}
+    )
+  },
+
+  reject: async (
+    prescriptionId,
+    payload = {}
+  ) => {
+    const id =
+      prescriptionIdFrom(
+        prescriptionId
+      )
+
+    const response =
+      await api.patch(
+        `/prescriptions/pharmacist/review/${id}`,
+        {
+          status: 'rejected',
+          medicines:
+            payload.medicines || [],
+          note:
+            payload.note ||
+            payload.reason ||
+            '',
+        }
+      )
+
+    return normalizeLivePrescription(
+      response?.data?.data || {}
+    )
+  },
+}
+export default function PrescriptionReview() {
+  const [prescriptions, setPrescriptions] = useState(mockPrescriptions)
+  const [selectedRx, setSelectedRx] = useState(null)
+  const [activeTab, setActiveTab] = useState('all')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [sortBy, setSortBy] = useState('Newest')
+  
+  const [medicines, setMedicines] = useState([])
+  
+  const [reviewNote, setReviewNote] = useState('')
+  const [noteError, setNoteError] = useState('')
+  const [actionRequiresNote, setActionRequiresNote] = useState(false)
+  
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [isMedicinesEdited, setIsMedicinesEdited] = useState(false)
+  const [actionResult, setActionResult] = useState(null)
+  // idle | loading | ready | error: decisions are only possible on a fully loaded DETAIL record.
+  const [detailState, setDetailState] = useState('idle')
+  const [ddiAcknowledged, setDdiAcknowledged] = useState(false)
+  const openedIdRef = useRef(null)
+  
+  const [showUpload, setShowUpload] = useState(false)
+  const [isDragOver, setIsDragOver] = useState(false)
+  const [uploadFile, setUploadFile] = useState(null)
+  const [uploadPatientName, setUploadPatientName] = useState('')
+  
+  const fileInputRef = useRef(null)
+  const noteRef = useRef(null)
+  const controls = useAnimation()
+  // LIVE_PRESCRIPTION_LOAD
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadLivePrescriptions() {
+      try {
+        const liveRows =
+          await prescriptionService.list()
+
+        if (!cancelled) {
+          setPrescriptions(
+            liveRows
+          )
+        }
+      } catch (error) {
+        if (!cancelled) {
+          showToast({
+            type: 'error',
+            message:
+              error?.response?.data?.message ||
+              error?.message ||
+              'Could not load prescriptions',
+          })
+        }
+      }
+    }
+
+    loadLivePrescriptions()
+
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  
+  const toast = useToast()
+  const showToast = toast?.showToast || console.log
+
+  function openReview(rx) {
+    openedIdRef.current = rx.id
+    setSelectedRx(rx)
+    setMedicines([...rx.medicines])
+    setReviewNote('')
+    setNoteError('')
+    setActionRequiresNote(false)
+    setIsMedicinesEdited(false)
+    setActionResult(null)
+    setDdiAcknowledged(false)
+    setDetailState('loading')
+
+    prescriptionService.detail(rx.id)
+      .then((detail) => {
+        // Ignore a late answer for a prescription the pharmacist has already moved away from.
+        if (openedIdRef.current !== rx.id) return
+        setSelectedRx(detail)
+        setMedicines([...detail.medicines])
+        setPrescriptions((rows) => rows.map((row) => (row.id === detail.id ? { ...row, ...detail } : row)))
+        setDetailState('ready')
+      })
+      .catch((err) => {
+        if (openedIdRef.current !== rx.id) return
+        setDetailState('error')
+        showToast({ type:'error', message: err?.response?.data?.message || 'Could not load the prescription detail' })
+      })
+  }
+
+  // Closing invalidates any in-flight detail request so a late answer cannot re-open the closed review.
+  function closeReview() {
+    openedIdRef.current = null
+    setSelectedRx(null)
+  }
+
+  // A 409 means the server holds a different state than this screen (already decided, or customer not confirmed).
+  // Reload the authoritative detail instead of leaving live buttons on a stale record.
+  function reloadAfterConflict(err) {
+    if (err?.response?.status === 409 && selectedRx) openReview(selectedRx)
+  }
+
+  function markDecided(status) {
+    setPrescriptions((rows) => rows.map((row) => (row.id === selectedRx.id ? { ...row, status } : row)))
+  }
+
+  const filteredRx = useMemo(() => {
+    let list = prescriptions
+    if (activeTab !== 'all') list = list.filter(r => r.status === activeTab)
+    if (searchQuery) list = list.filter(r =>
+      r.patientName.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      r.id.toLowerCase().includes(searchQuery.toLowerCase()))
+    if (sortBy === 'Newest') list = [...list].sort((a,b) => new Date(b.uploadDate)-new Date(a.uploadDate))
+    if (sortBy === 'Oldest') list = [...list].sort((a,b) => new Date(a.uploadDate)-new Date(b.uploadDate))
+    return list
+  }, [prescriptions, activeTab, searchQuery, sortBy])
+
+  const total = prescriptions.length
+  const pending = prescriptions.filter(r => r.status === 'pending')
+  const approved = prescriptions.filter(r => r.status === 'approved')
+  const flagged = prescriptions.filter(r => r.status === 'flagged')
+  const rejected = prescriptions.filter(r => r.status === 'rejected')
+
+  const tabs = [
+    { id:'all',      label:'All',      count: total },
+    { id:'pending',  label:'Pending',  count: pending.length },
+    { id:'approved', label:'Approved', count: approved.length },
+    { id:'flagged',  label:'Flagged',  count: flagged.length },
+    { id:'rejected', label:'Rejected', count: rejected.length },
+  ]
+
+  function nextRx() {
+    const idx = filteredRx.findIndex(r => r.id === selectedRx?.id)
+    const next = filteredRx[idx + 1]
+    if (next) openReview(next)
+  }
+
+  function prevRx() {
+    const idx = filteredRx.findIndex(r => r.id === selectedRx?.id)
+    const prev = filteredRx[idx - 1]
+    if (prev) openReview(prev)
+  }
+
+  function moveToNext() {
+    const idx = filteredRx.findIndex(r => r.id === selectedRx?.id)
+    const next = filteredRx[idx + 1]
+    if (next) openReview(next)
+    else closeReview()
+    setActionResult(null)
+  }
+
+  const handleDrop = (e) => {
+    e.preventDefault()
+    setIsDragOver(false)
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      setUploadFile(e.dataTransfer.files[0])
+    }
+  }
+
+  const handleFileSelect = (e) => {
+    if (e.target.files && e.target.files[0]) {
+      setUploadFile(e.target.files[0])
+    }
+  }
+
+  const handleUploadSubmit = () => {
+    showToast({ type:'success', message: 'Prescription uploaded successfully' })
+    setShowUpload(false)
+    setUploadFile(null)
+    setUploadPatientName('')
+  }
+
+  const updateMedicine = (index, field, value) => {
+    const updated = [...medicines]
+    updated[index][field] = value
+    setMedicines(updated)
+    setIsMedicinesEdited(true)
+  }
+
+  const removeMedicine = (index) => {
+    const updated = medicines.filter((_, i) => i !== index)
+    setMedicines(updated)
+    setIsMedicinesEdited(true)
+  }
+
+  const addMedicineRow = () => {
+    setMedicines([
+      ...medicines,
+      { id: Date.now().toString(), name: '', genericName: '', dosage: '', frequency: '' }
+    ])
+    setIsMedicinesEdited(true)
+  }
+
+
+  // A decision is possible once, on a pending request; approval also needs the customer's confirmation
+  // (the backend enforces both and answers 409 otherwise).
+  const detailReady = detailState === 'ready'
+  const isDecided = Boolean(actionResult) || (selectedRx && selectedRx.status !== 'pending') || !detailReady
+  const customerConfirmed = selectedRx?.customerVerificationStatus === 'confirmed'
+  const ddiReviewPending = needsManualReview(selectedRx?.ddiContext, medicines.length) && !ddiAcknowledged
+
+  async function handleApprove() {
+    if (isSubmitting || isDecided || !customerConfirmed || ddiReviewPending) return
+    // Mirrors the server: when the interaction check could not clear the prescription, the note must say how it was reviewed.
+    if (needsManualReview(selectedRx?.ddiContext, medicines.length) && reviewNote.trim().length < 15) {
+      setNoteError('Record in the note how the interactions were reviewed (at least 15 characters)')
+      setActionRequiresNote(true)
+      noteRef.current?.scrollIntoView({ behavior:'smooth' })
+      return
+    }
+    setIsSubmitting(true)
+    try {
+      await prescriptionService.approve(selectedRx.id, {
+        medicines, note: reviewNote, ddiAcknowledged
+      })
+      showToast({ type:'success', message:`Prescription approved for ${selectedRx.patientName}` })
+      setActionResult('approved')
+      markDecided('approved')
+      setTimeout(() => {
+        moveToNext()
+      }, 1500)
+    } catch (err) {
+      showToast({ type:'error', message: err?.response?.data?.message || err.message })
+      reloadAfterConflict(err)
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  async function handleFlag() {
+    if (isSubmitting || isDecided) return
+    if (!reviewNote.trim()) {
+      setNoteError('Please add a note explaining why this is flagged')
+      setActionRequiresNote(true)
+      noteRef.current?.scrollIntoView({ behavior:'smooth' })
+      return
+    }
+    setIsSubmitting(true)
+    try {
+      await prescriptionService.flag(selectedRx.id, {
+        medicines, note: reviewNote
+      })
+      showToast({ type:'warning', message:`Prescription flagged — ${reviewNote.slice(0,40)}...` })
+      setActionResult('flagged')
+      markDecided('flagged')
+      setTimeout(moveToNext, 1500)
+    } catch (err) {
+      showToast({ type:'error', message: err?.response?.data?.message || err.message })
+      reloadAfterConflict(err)
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  async function handleReject() {
+    if (isSubmitting || isDecided) return
+    if (!reviewNote.trim()) {
+      setNoteError('A note is mandatory when rejecting a prescription')
+      setActionRequiresNote(true)
+      controls.start({ x:[0,-6,6,-4,4,0], transition:{duration:0.4} })
+      noteRef.current?.scrollIntoView({ behavior:'smooth' })
+      return
+    }
+    setIsSubmitting(true)
+    try {
+      await prescriptionService.reject(selectedRx.id, {
+        note: reviewNote, reason: 'Rejected by pharmacist'
+      })
+      showToast({ type:'error', message:`Prescription rejected` })
+      setActionResult('rejected')
+      markDecided('rejected')
+      setTimeout(moveToNext, 1500)
+    } catch (err) {
+      showToast({ type:'error', message: err?.response?.data?.message || err.message })
+      reloadAfterConflict(err)
+    } finally {
+      setIsSubmitting(false)
+    }
+  }
+
+  useEffect(() => {
+    function handleKey(e) {
+      if (!selectedRx) return
+      if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return
+      if (e.key === 'a' || e.key === 'A') handleApprove()
+      if (e.key === 'f' || e.key === 'F') handleFlag()
+      if (e.key === 'r' || e.key === 'R') handleReject()
+      if (e.key === 'Escape') closeReview()
+      if (e.key === 'ArrowRight') nextRx()
+      if (e.key === 'ArrowLeft') prevRx()
+    }
+    window.addEventListener('keydown', handleKey)
+    return () => window.removeEventListener('keydown', handleKey)
+  }, [selectedRx, reviewNote, medicines, detailState, ddiAcknowledged, actionResult, isSubmitting])
+
+  const safeFormatDate = (date) => formatDate ? formatDate(date) : new Date(date).toLocaleDateString()
+  const safeFormatTimeAgo = (date) => formatTimeAgo ? formatTimeAgo(date) : 'Recently'
+
+  return (
+    <div style={{ padding: '1.5rem', width: '100%', maxWidth: 1400, margin: '0 auto' }}>
+      
+      {/* PAGE HEADER */}
+      <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', marginBottom:'1.25rem' }}>
+        <div style={{ display:'flex', alignItems:'center', gap:'0.75rem' }}>
+          {selectedRx && (
+            <motion.button
+              initial={{ opacity:0, x:-10 }}
+              animate={{ opacity:1, x:0 }}
+              whileHover={{ x:-3 }}
+              onClick={closeReview}
+              style={{ display:'flex', alignItems:'center', gap:6, border:'none',
+                       background:'none', cursor:'pointer', color:'var(--gray-600)',
+                       fontFamily:'var(--font-body)', fontSize:'0.82rem', padding:0 }}>
+              <ArrowLeft size={16} /> Back to Queue
+            </motion.button>
+          )}
+          <div>
+            <h1 style={{ fontFamily:'var(--font-display)', fontWeight:800,
+                         fontSize:'1.6rem', color:'var(--navy)', marginBottom:2 }}>
+              Prescription Review
+            </h1>
+            <p style={{ fontSize:'0.78rem', color:'var(--gray-400)', fontWeight:300 }}>
+              {selectedRx
+                ? `Reviewing: ${selectedRx.patientName} · ${safeFormatDate(selectedRx.uploadDate)}`
+                : `Overview › All Prescriptions`}
+            </p>
+          </div>
+        </div>
+
+        <div style={{ display:'flex', gap:'0.6rem', alignItems:'center' }}>
+
+          <motion.div
+            whileHover={{ boxShadow:'var(--dash-shadow-hover)' }}
+            style={{ display:'flex', alignItems:'center', gap:6,
+                     padding:'0.5rem 0.9rem', borderRadius:100,
+                     border:'1px solid var(--dash-border)', background:'white',
+                     fontSize:'0.82rem', color:'var(--navy)', cursor:'pointer' }}>
+            <Download size={14} /> Export
+          </motion.div>
+
+          <motion.div
+            whileHover={{ boxShadow:'var(--dash-shadow-hover)' }}
+            style={{ display:'flex', alignItems:'center', gap:6,
+                     padding:'0.5rem 0.9rem', borderRadius:100,
+                     border:'1px solid var(--dash-border)', background:'white',
+                     fontSize:'0.82rem', color:'var(--navy)', cursor:'pointer' }}>
+            <SlidersHorizontal size={14} /> Filter
+          </motion.div>
+        </div>
+      </div>
+
+      {/* STATUS TABS */}
+      {!selectedRx && (
+        <div style={{ display:'flex', alignItems:'center', gap:'0.35rem',
+                      background:'white', borderRadius:100, padding:4,
+                      border:'1px solid var(--dash-border)',
+                      boxShadow:'var(--dash-shadow)',
+                      marginBottom:'1.25rem',
+                      width:'fit-content' }}>
+          {tabs.map(tab => (
+            <motion.button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              style={{ position:'relative', padding:'0.42rem 1rem',
+                       borderRadius:100, border:'none', background:'transparent',
+                       fontFamily:'var(--font-body)', fontSize:'0.82rem',
+                       fontWeight: activeTab===tab.id ? 600 : 400,
+                       color: activeTab===tab.id ? 'white' : 'var(--gray-600)',
+                       cursor:'pointer', display:'flex', alignItems:'center', gap:6 }}>
+              {activeTab===tab.id && (
+                <motion.div
+                  layoutId="rx-tab-pill"
+                  style={{ position:'absolute', inset:0, borderRadius:100,
+                           background:'var(--navy)', zIndex:0 }}
+                  transition={{ type:'spring', stiffness:500, damping:35 }}
+                />
+              )}
+              <span style={{ position:'relative', zIndex:1 }}>{tab.label}</span>
+              {tab.count > 0 && (
+                <span style={{ position:'relative', zIndex:1,
+                               background: activeTab===tab.id
+                                 ? 'rgba(255,255,255,0.2)'
+                                 : 'var(--dash-bg)',
+                               borderRadius:100, fontSize:'0.65rem',
+                               fontWeight:700, padding:'1px 6px',
+                               color: activeTab===tab.id ? 'white' : 'var(--gray-600)' }}>
+                  {tab.count}
+                </span>
+              )}
+            </motion.button>
+          ))}
+        </div>
+      )}
+
+      {/* PAGE BODY */}
+      <AnimatePresence mode="wait">
+        {!selectedRx ? (
+          <motion.div
+            key="queue-view"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            style={{ background: 'white', borderRadius: 'var(--dash-radius)', boxShadow: 'var(--dash-shadow)' }}
+          >
+            {/* SEARCH + SORT ROW */}
+            <div style={{ display:'flex', alignItems:'center', gap:'0.75rem',
+                          padding:'1rem 1.25rem', borderBottom:'1px solid var(--dash-border)' }}>
+              <div style={{ flex:1, position:'relative', maxWidth:320 }}>
+                <Search size={15} style={{ position:'absolute', left:12, top:'50%',
+                                           transform:'translateY(-50%)', color:'var(--gray-400)' }} />
+                <input
+                  value={searchQuery} onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="Search by patient name or Rx ID..."
+                  style={{ width:'100%', height:38, background:'var(--dash-bg)',
+                           border:'1px solid var(--dash-border)', borderRadius:100,
+                           paddingLeft:36, paddingRight:12, fontFamily:'var(--font-body)',
+                           fontSize:'0.82rem', color:'var(--navy)', outline:'none' }}
+                />
+              </div>
+              <div style={{ display:'flex', gap:'0.4rem' }}>
+                {['Newest','Oldest'].map(sort => (
+                  <motion.div key={sort}
+                    onClick={() => setSortBy(sort)}
+                    whileHover={{ boxShadow:'var(--dash-shadow-hover)' }}
+                    style={{ padding:'0.4rem 0.875rem', borderRadius:100,
+                             border:'1px solid var(--dash-border)', fontSize:'0.78rem',
+                             background: sortBy===sort ? 'var(--navy)' : 'white',
+                             color: sortBy===sort ? 'white' : 'var(--gray-600)',
+                             cursor:'pointer', fontWeight: sortBy===sort ? 600 : 400,
+                             transition:'all 0.2s' }}>
+                    {sort}
+                  </motion.div>
+                ))}
+              </div>
+              <span style={{ marginLeft:'auto', fontSize:'0.75rem', color:'var(--gray-400)' }}>
+                {filteredRx.length} prescriptions
+              </span>
+            </div>
+
+            {/* TABLE */}
+            {filteredRx.length === 0 ? (
+              <motion.div initial={{opacity:0}} animate={{opacity:1}}
+                style={{ textAlign:'center', padding:'4rem 2rem' }}>
+                <FileX size={48} color="var(--gray-200)" strokeWidth={1} style={{marginBottom:'1rem', margin:'0 auto'}} />
+                <p style={{fontFamily:'var(--font-display)', fontWeight:700, color:'var(--gray-400)'}}>
+                  No prescriptions {activeTab !== 'all' ? `with "${activeTab}" status` : 'found'}
+                </p>
+                <p style={{fontSize:'0.82rem', color:'var(--gray-400)', fontWeight:300, marginTop:4}}>
+                  {searchQuery ? 'Try a different search term' : 'Upload a prescription to get started'}
+                </p>
+              </motion.div>
+            ) : (
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
+                  <thead>
+                    <tr style={{ borderBottom: '1px solid var(--dash-border)', color: 'var(--gray-400)', fontSize: '0.78rem', fontWeight: 500 }}>
+                      <th style={{ padding: '1rem 1.25rem', fontWeight: 500 }}>#</th>
+                      <th style={{ padding: '1rem 0', fontWeight: 500 }}>Patient Name</th>
+                      <th style={{ padding: '1rem 0', fontWeight: 500 }}>Upload Date</th>
+                      <th style={{ padding: '1rem 0', fontWeight: 500 }}>Medicines</th>
+                      <th style={{ padding: '1rem 0', fontWeight: 500, minWidth: 120 }}>OCR Confidence</th>
+                      <th style={{ padding: '1rem 0', fontWeight: 500 }}>Status</th>
+                      <th style={{ padding: '1rem 1.25rem 1rem 0', fontWeight: 500 }}>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredRx.map((rx, i) => (
+                      <motion.tr
+                        key={rx.id}
+                        className={`rx-table-row ${selectedRx?.id === rx.id ? 'selected' : ''}`}
+                        initial={{ opacity:0, y:10 }}
+                        animate={{ opacity:1, y:0 }}
+                        transition={{ delay: i * 0.05 }}
+                        onClick={() => openReview(rx)}
+                        whileHover={{ backgroundColor:'var(--dash-bg)' }}
+                        style={{ borderBottom: '1px solid var(--dash-border)' }}
+                      >
+                        <td style={{ padding:'1rem 1.25rem', fontSize:'0.78rem',
+                                     color:'var(--gray-400)', fontWeight:300 }}>
+                          #{rx.prescriptionId ?? String(i+1).padStart(3,'0')}
+                        </td>
+
+                        <td style={{ padding:'1rem 0' }}>
+                          <div style={{ display:'flex', alignItems:'center', gap:'0.625rem' }}>
+                            <div style={{ width:32, height:32, borderRadius:'50%', flexShrink:0,
+                                          background:`hsl(${rx.hue},60%,88%)`, display:'flex',
+                                          alignItems:'center', justifyContent:'center',
+                                          fontFamily:'var(--font-display)', fontWeight:700,
+                                          fontSize:'0.72rem', color:`hsl(${rx.hue},50%,35%)` }}>
+                              {rx.initials}
+                            </div>
+                            <div>
+                              <p style={{ fontSize:'0.85rem', fontWeight:600, color:'var(--navy)' }}>
+                                {rx.patientName}
+                              </p>
+                              <p style={{ fontSize:'0.7rem', color:'var(--gray-400)', fontWeight:300 }}>
+                                ID: {rx.patientId}
+                              </p>
+                            </div>
+                          </div>
+                        </td>
+
+                        <td style={{ padding:'1rem 0' }}>
+                          <p style={{ fontSize:'0.82rem', color:'var(--navy)', fontWeight:400 }}>
+                            {safeFormatDate(rx.uploadDate)}
+                          </p>
+                          <p style={{ fontSize:'0.7rem', color:'var(--gray-400)', fontWeight:300 }}>
+                            {safeFormatTimeAgo(rx.uploadDate)}
+                          </p>
+                        </td>
+
+                        <td style={{ padding:'1rem 0' }}>
+                          <div style={{ display:'flex', alignItems:'center', gap: 6 }}>
+                            <div style={{ width:28, height:28, borderRadius:8,
+                                          background:'var(--blue-light)', display:'flex',
+                                          alignItems:'center', justifyContent:'center' }}>
+                              <Pill size={13} color="var(--blue)" />
+                            </div>
+                            <div>
+                              <span style={{ fontSize:'0.85rem', fontWeight:600, color:'var(--navy)' }}>
+                                {rx.medicineCount}
+                              </span>
+                              <span style={{ fontSize:'0.72rem', color:'var(--gray-400)',
+                                             fontWeight:300, marginLeft:4 }}>medicines</span>
+                            </div>
+                          </div>
+                        </td>
+
+                        <td style={{ padding:'1rem 0', minWidth:120, paddingRight: '1rem' }}>
+                          <ConfidenceBar value={rx.confidence} compact={false} />
+                        </td>
+
+                        <td style={{ padding:'1rem 0' }}>
+                          <StatusBadge status={rx.status} size="md" />
+                        </td>
+
+                        <td style={{ padding:'1rem 1.25rem 1rem 0' }}>
+                          <div style={{ display:'flex', gap:'0.4rem' }}>
+                            <motion.div
+                              whileHover={{ background:'var(--navy)', color:'white',
+                                            borderColor:'var(--navy)' }}
+                              whileTap={{ scale:0.95 }}
+                              onClick={e => { e.stopPropagation(); openReview(rx) }}
+                              style={{ padding:'0.3rem 0.75rem', borderRadius:100,
+                                       border:'1px solid var(--dash-border)', background:'white',
+                                       fontSize:'0.72rem', fontWeight:500, color:'var(--navy)',
+                                       cursor:'pointer', transition:'all 0.2s',
+                                       display:'flex', alignItems:'center', gap:5 }}>
+                              <Eye size={12} /> Review
+                            </motion.div>
+                          </div>
+                        </td>
+                      </motion.tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            
+            {filteredRx.length > 0 && (
+               <div style={{ padding: '1rem 1.25rem', borderTop: '1px solid var(--dash-border)', display: 'flex', justifyContent: 'center' }}>
+                 <Pagination currentPage={1} totalPages={1} onPageChange={() => {}} />
+               </div>
+            )}
+          </motion.div>
+        ) : (
+          <motion.div
+            key="split-view"
+            initial={{ opacity:0 }}
+            animate={{ opacity:1 }}
+            exit={{ opacity:0 }}
+            style={{ display:'grid', gridTemplateColumns:'42% 58%',
+                     gap:'1rem', height:'calc(100vh - 220px)', minHeight:600 }}
+          >
+            <motion.div
+              initial={{ opacity:0, x:-30 }}
+              animate={{ opacity:1, x:0 }}
+              transition={{ duration:0.5, ease:[0.16,1,0.3,1] }}
+              style={{ display:'flex', flexDirection:'column', gap:'0.75rem', height:'100%' }}
+            >
+              <div style={{ background:'white', border:'1px solid var(--dash-border)',
+                            borderRadius:'var(--dash-radius)', padding:'1rem 1.25rem',
+                            display:'flex', alignItems:'center', gap:'0.875rem' }}>
+                <div style={{ width:42, height:42, borderRadius:'50%', flexShrink:0,
+                              background:`hsl(${selectedRx.hue},60%,88%)`, display:'flex',
+                              alignItems:'center', justifyContent:'center',
+                              fontFamily:'var(--font-display)', fontWeight:700,
+                              color:`hsl(${selectedRx.hue},50%,35%)` }}>
+                  {selectedRx.initials}
+                </div>
+                <div style={{ flex:1 }}>
+                  <p style={{ fontFamily:'var(--font-display)', fontWeight:700,
+                              fontSize:'0.95rem', color:'var(--navy)' }}>
+                    {selectedRx.patientName}
+                  </p>
+                  <p style={{ fontSize:'0.72rem', color:'var(--gray-400)', fontWeight:300 }}>
+                    Uploaded {safeFormatTimeAgo(selectedRx.uploadDate)} · {selectedRx.medicineCount} medicines
+                  </p>
+                </div>
+                <StatusBadge status={selectedRx.status} size="sm" />
+                <ConfidenceBar value={selectedRx.confidence} compact />
+              </div>
+
+              <div style={{ flex:1 }}>
+                <ImageViewer
+                  src={selectedRx.imageUrl}
+                  alt={`Prescription for ${selectedRx.patientName}`}
+                  isProcessing={selectedRx.isProcessing}
+                />
+              </div>
+
+              <RawOcrBlock text={selectedRx.rawOcrText} />
+
+              <div style={{ display:'flex', gap:'0.5rem' }}>
+                <motion.div whileHover={{y:-2}} onClick={prevRx}
+                  style={{ flex:1, padding:'0.55rem', borderRadius:100,
+                           border:'1px solid var(--dash-border)', background:'white',
+                           display:'flex', alignItems:'center', justifyContent:'center',
+                           gap:6, fontSize:'0.78rem', color:'var(--gray-600)',
+                           cursor:'pointer', fontWeight:400 }}>
+                  <ChevronLeft size={14} /> Previous
+                </motion.div>
+                <motion.div whileHover={{y:-2}} onClick={nextRx}
+                  style={{ flex:1, padding:'0.55rem', borderRadius:100,
+                           border:'1px solid var(--dash-border)', background:'white',
+                           display:'flex', alignItems:'center', justifyContent:'center',
+                           gap:6, fontSize:'0.78rem', color:'var(--gray-600)',
+                           cursor:'pointer', fontWeight:400 }}>
+                  Next <ChevronRight size={14} />
+                </motion.div>
+              </div>
+            </motion.div>
+
+            <motion.div
+              initial={{ opacity:0, x:30 }}
+              animate={{ opacity:1, x:0 }}
+              transition={{ duration:0.5, delay:0.1, ease:[0.16,1,0.3,1] }}
+              style={{ display:'flex', flexDirection:'column', gap:'0.85rem',
+                       height:'100%', overflowY:'auto',
+                       paddingRight:'0.25rem',
+                       scrollbarWidth:'thin',
+                       scrollbarColor:'var(--gray-200) transparent' }}
+            >
+              <div style={{ background:'white', border:'1px solid var(--dash-border)',
+                            borderRadius:'var(--dash-radius)',
+                            boxShadow:'var(--dash-shadow)' }}>
+
+                <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between',
+                              padding:'1rem 1.25rem',
+                              borderBottom:'1px solid var(--dash-border)' }}>
+                  <div style={{ display:'flex', alignItems:'center', gap:'0.5rem' }}>
+                    <div style={{ width:28, height:28, borderRadius:8, background:'var(--blue-light)',
+                                  display:'flex', alignItems:'center', justifyContent:'center' }}>
+                      <Pill size={14} color="var(--blue)" />
+                    </div>
+                    <h3 style={{ fontFamily:'var(--font-display)', fontWeight:600,
+                                 fontSize:'0.95rem', color:'var(--navy)' }}>
+                      Extracted Medicines
+                    </h3>
+                    <span style={{ background:'var(--dash-bg)', borderRadius:100,
+                                   padding:'2px 8px', fontSize:'0.68rem',
+                                   fontWeight:700, color:'var(--gray-600)' }}>
+                      {medicines.length} found
+                    </span>
+                  </div>
+                  <motion.div
+                    whileHover={{ scale:1.05 }}
+                    whileTap={{ scale:0.95 }}
+                    onClick={addMedicineRow}
+                    style={{ display:'flex', alignItems:'center', gap:5,
+                             padding:'0.35rem 0.75rem', borderRadius:100,
+                             border:'1px solid var(--dash-border)', background:'white',
+                             fontSize:'0.72rem', fontWeight:500, color:'var(--navy)',
+                             cursor:'pointer' }}>
+                    <Plus size={12} /> Add Medicine
+                  </motion.div>
+                </div>
+
+                <div style={{ padding:'0.5rem 0' }}>
+                  <AnimatePresence>
+                    {medicines.map((med, i) => (
+                      <motion.div
+                        key={med.id}
+                        initial={{ opacity:0, y:10 }}
+                        animate={{ opacity:1, y:0 }}
+                        exit={{ opacity:0, height:0, marginBottom:0 }}
+                        transition={{ delay: i * 0.05 }}
+                        style={{ display:'grid',
+                                 gridTemplateColumns:'2fr 1fr 1fr auto',
+                                 gap:'0.5rem', padding:'0.625rem 1.25rem',
+                                 alignItems:'center',
+                                 borderBottom:'1px solid var(--dash-border)' }}
+                      >
+                        <div>
+                          <input
+                            value={med.name}
+                            onChange={e => updateMedicine(i, 'name', e.target.value)}
+                            style={{ width:'100%', border:'none', background:'transparent',
+                                     fontFamily:'var(--font-body)', fontSize:'0.85rem',
+                                     fontWeight:500, color:'var(--navy)', outline:'none',
+                                     borderBottom:'1.5px solid transparent',
+                                     padding:'2px 0', transition:'border-color 0.2s' }}
+                            onFocus={e => e.target.style.borderBottomColor='var(--blue)'}
+                            onBlur={e => e.target.style.borderBottomColor='transparent'}
+                          />
+                          <p style={{ fontSize:'0.68rem', color:'var(--gray-400)', fontWeight:300,
+                                      marginTop:2 }}>
+                            {med.genericName}
+                          </p>
+                          <MedicineEvidence evidence={selectedRx.evidence?.[med.id]} />
+                        </div>
+
+                        <input
+                          value={med.dosage}
+                          onChange={e => updateMedicine(i, 'dosage', e.target.value)}
+                          placeholder="e.g. 500mg"
+                          style={{ border:'1px solid var(--dash-border)', borderRadius:6,
+                                   padding:'0.3rem 0.5rem', fontSize:'0.78rem',
+                                   fontFamily:'var(--font-body)', color:'var(--navy)',
+                                   outline:'none', background:'var(--dash-bg)',
+                                   transition:'border-color 0.2s' }}
+                          onFocus={e => e.target.style.borderColor='var(--blue)'}
+                          onBlur={e => e.target.style.borderColor='var(--dash-border)'}
+                        />
+
+                        <input
+                          value={med.frequency}
+                          onChange={e => updateMedicine(i, 'frequency', e.target.value)}
+                          placeholder="e.g. 3x daily"
+                          style={{ border:'1px solid var(--dash-border)', borderRadius:6,
+                                   padding:'0.3rem 0.5rem', fontSize:'0.78rem',
+                                   fontFamily:'var(--font-body)', color:'var(--navy)',
+                                   outline:'none', background:'var(--dash-bg)',
+                                   transition:'border-color 0.2s' }}
+                          onFocus={e => e.target.style.borderColor='var(--blue)'}
+                          onBlur={e => e.target.style.borderColor='var(--dash-border)'}
+                        />
+
+                        <motion.div
+                          whileHover={{ color:'var(--red)', background:'var(--red-light)' }}
+                          whileTap={{ scale:0.9 }}
+                          onClick={() => removeMedicine(i)}
+                          style={{ width:26, height:26, borderRadius:'50%',
+                                   display:'flex', alignItems:'center', justifyContent:'center',
+                                   cursor:'pointer', color:'var(--gray-400)',
+                                   transition:'all 0.15s' }}>
+                          <Trash2 size={12} />
+                        </motion.div>
+                      </motion.div>
+                    ))}
+                  </AnimatePresence>
+                </div>
+
+              </div>
+
+              {detailState === 'loading' && (
+                <p className="sf-muted" role="status" style={{ fontSize:'0.85rem' }}>Loading prescription detail and interaction context...</p>
+              )}
+              {detailState === 'error' && (
+                <p role="alert" style={{ fontSize:'0.85rem', color:'var(--red)' }}>
+                  The prescription detail could not be loaded, so decisions are disabled. Close and reopen it to retry.
+                </p>
+              )}
+              {detailReady && (
+                <PrescriptionDdiContext
+                  acknowledged={ddiAcknowledged}
+                  approvedCount={medicines.length}
+                  context={selectedRx.ddiContext}
+                  onAcknowledge={setDdiAcknowledged}
+                />
+              )}
+
+              <div ref={noteRef} style={{ background:'white', border:'1px solid var(--dash-border)',
+                            borderRadius:'var(--dash-radius)', padding:'1.25rem',
+                            boxShadow:'var(--dash-shadow)' }}>
+                <div style={{ display:'flex', alignItems:'center', gap:'0.5rem', marginBottom:'0.875rem' }}>
+                  <div style={{ width:28, height:28, borderRadius:8,
+                                background:'var(--purple-light)',
+                                display:'flex', alignItems:'center', justifyContent:'center' }}>
+                    <MessageSquarePlus size={14} color="var(--purple)" />
+                  </div>
+                  <h3 style={{ fontFamily:'var(--font-display)', fontWeight:600,
+                               fontSize:'0.95rem', color:'var(--navy)' }}>
+                    Pharmacist Note
+                  </h3>
+                  {reviewNote && (
+                    <span style={{ fontSize:'0.68rem', color:'var(--gray-400)', marginLeft:'auto' }}>
+                      {reviewNote.length}/500
+                    </span>
+                  )}
+                </div>
+                <RichTextNote
+                  value={reviewNote}
+                  onChange={setReviewNote}
+                  placeholder="Add observations, dosage adjustments, patient counseling notes..."
+                  label=""
+                  required={actionRequiresNote}
+                  error={noteError}
+                  maxLength={500}
+                />
+              </div>
+
+              <motion.div
+                animate={controls}
+                style={{ background:'var(--dash-card-dark)',
+                         borderRadius:'var(--dash-radius)',
+                         padding:'1.25rem', boxShadow:'var(--dash-shadow)' }}>
+                <p style={{ fontSize:'0.72rem', color:'rgba(255,255,255,0.4)',
+                            fontWeight:300, marginBottom:'0.875rem',
+                            textTransform:'uppercase', letterSpacing:'0.06em' }}>
+                  Review Decision
+                </p>
+
+                <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr 1fr', gap:'0.6rem' }}>
+                  <motion.button
+                    whileHover={{ y:-3, boxShadow:'0 12px 32px rgba(16,185,129,0.3)' }}
+                    whileTap={{ scale:0.97 }}
+                    onClick={handleApprove}
+                    disabled={isSubmitting || isDecided || !customerConfirmed || ddiReviewPending}
+                    title={!customerConfirmed ? 'The customer has not confirmed this prescription yet' : ddiReviewPending ? 'Confirm that you reviewed the interactions first' : undefined}
+                    style={{ padding:'0.75rem', borderRadius:12, border:'none',
+                             background:'var(--green)', color:'white', cursor:'pointer',
+                             fontFamily:'var(--font-body)', fontWeight:600, fontSize:'0.875rem',
+                             display:'flex', flexDirection:'column', alignItems:'center',
+                             gap:6, transition:'all 0.2s', position:'relative', overflow:'hidden' }}>
+                    <CheckCircle size={20} />
+                    Approve
+                    <span style={{ fontSize:'0.65rem', fontWeight:300, opacity:0.8 }}>
+                      {customerConfirmed ? 'Reviewed medicines' : 'Awaiting customer'}
+                    </span>
+                  </motion.button>
+
+                  <motion.button
+                    whileHover={{ y:-3, boxShadow:'0 12px 32px rgba(249,115,22,0.3)' }}
+                    whileTap={{ scale:0.97 }}
+                    onClick={handleFlag}
+                    disabled={isSubmitting || isDecided}
+                    style={{ padding:'0.75rem', borderRadius:12, border:'none',
+                             background:'var(--rx-flagged)', color:'white', cursor:'pointer',
+                             fontFamily:'var(--font-body)', fontWeight:600, fontSize:'0.875rem',
+                             display:'flex', flexDirection:'column', alignItems:'center',
+                             gap:6, transition:'all 0.2s' }}>
+                    <Flag size={20} />
+                    Flag
+                    <span style={{ fontSize:'0.65rem', fontWeight:300, opacity:0.8 }}>
+                      Needs attention
+                    </span>
+                  </motion.button>
+
+                  <motion.button
+                    whileHover={{ y:-3, boxShadow:'0 12px 32px rgba(239,68,68,0.3)' }}
+                    whileTap={{ scale:0.97 }}
+                    onClick={handleReject}
+                    disabled={isSubmitting || isDecided}
+                    style={{ padding:'0.75rem', borderRadius:12, border:'none',
+                             background:'var(--red)', color:'white', cursor:'pointer',
+                             fontFamily:'var(--font-body)', fontWeight:600, fontSize:'0.875rem',
+                             display:'flex', flexDirection:'column', alignItems:'center',
+                             gap:6, transition:'all 0.2s' }}>
+                    <XCircle size={20} />
+                    Reject
+                    <span style={{ fontSize:'0.65rem', fontWeight:300, opacity:0.8 }}>
+                      Note required
+                    </span>
+                  </motion.button>
+                </div>
+
+                <AnimatePresence>
+                  {actionRequiresNote && !reviewNote.trim() && (
+                    <motion.div
+                      initial={{ opacity:0, y:8 }}
+                      animate={{ opacity:1, y:0 }}
+                      exit={{ opacity:0, y:-8 }}
+                      style={{ marginTop:'0.75rem', padding:'0.6rem 0.875rem',
+                               background:'rgba(239,68,68,0.15)',
+                               border:'1px solid rgba(239,68,68,0.3)',
+                               borderRadius:10, display:'flex', alignItems:'center', gap:8 }}>
+                      <AlertCircle size={14} color='#fca5a5' />
+                      <p style={{ fontSize:'0.75rem', color:'#fca5a5', fontWeight:400 }}>
+                        A pharmacist note is required before rejecting
+                      </p>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                <p style={{ textAlign:'center', marginTop:'0.75rem',
+                            fontSize:'0.65rem', color:'rgba(255,255,255,0.25)' }}>
+                  Shortcuts: A to Approve · F to Flag · R to Reject
+                </p>
+              </motion.div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {showUpload && (
+          <motion.div
+            initial={{ opacity:0 }}
+            animate={{ opacity:1 }}
+            exit={{ opacity:0 }}
+            style={{ position:'fixed', inset:0, background:'rgba(0,0,0,0.5)',
+                     backdropFilter:'blur(4px)', zIndex:200,
+                     display:'flex', alignItems:'center', justifyContent:'center' }}
+            onClick={() => setShowUpload(false)}
+          >
+            <motion.div
+              initial={{ scale:0.92, opacity:0 }}
+              animate={{ scale:1, opacity:1 }}
+              exit={{ scale:0.92, opacity:0 }}
+              transition={{ type:'spring', stiffness:400, damping:30 }}
+              onClick={e => e.stopPropagation()}
+              style={{ background:'white', borderRadius:'var(--dash-radius)',
+                       padding:'2.5rem', maxWidth:480, width:'90%',
+                       boxShadow:'0 32px 80px rgba(0,0,0,0.2)' }}
+            >
+              <motion.div
+                animate={isDragOver
+                  ? { borderColor:'var(--blue)', background:'var(--blue-light)' }
+                  : { borderColor:'var(--dash-border)', background:'var(--dash-bg)' }}
+                onDragOver={e => { e.preventDefault(); setIsDragOver(true) }}
+                onDragLeave={() => setIsDragOver(false)}
+                onDrop={handleDrop}
+                onClick={() => fileInputRef.current?.click()}
+                style={{ border:'2px dashed', borderRadius:16, padding:'2.5rem',
+                         textAlign:'center', cursor:'pointer', transition:'all 0.2s' }}
+              >
+                <motion.div
+                  animate={isDragOver ? { scale:1.1, y:-4 } : { scale:1, y:0 }}
+                  style={{ marginBottom:'1rem', display:'flex', justifyContent:'center' }}>
+                  <Upload size={40} color={isDragOver ? 'var(--blue)' : 'var(--gray-400)'}
+                          strokeWidth={1.5} />
+                </motion.div>
+                <p style={{ fontFamily:'var(--font-display)', fontWeight:700,
+                            color: isDragOver ? 'var(--blue)' : 'var(--navy)',
+                            marginBottom:'0.4rem' }}>
+                  {isDragOver ? 'Drop to upload' : 'Upload prescription image'}
+                </p>
+                <p style={{ fontSize:'0.78rem', color:'var(--gray-400)', fontWeight:300 }}>
+                  PNG, JPG, PDF · Max 10MB · Drag & drop or click to browse
+                </p>
+                <input ref={fileInputRef} type="file"
+                       accept="image/*,.pdf" onChange={handleFileSelect}
+                       style={{ display:'none' }} />
+              </motion.div>
+
+              <div style={{ marginTop:'1.25rem' }}>
+                <label style={{ fontSize:'0.78rem', fontWeight:600, color:'var(--gray-800)',
+                                display:'block', marginBottom:'0.35rem' }}>
+                  Patient Name
+                </label>
+                <input
+                  value={uploadPatientName}
+                  onChange={e => setUploadPatientName(e.target.value)}
+                  placeholder="Enter patient name"
+                  className="auth-input"
+                />
+              </div>
+
+              <div style={{ display:'flex', gap:'0.75rem', marginTop:'1.25rem' }}>
+                <motion.button whileHover={{y:-2}} whileTap={{scale:0.97}}
+                  onClick={() => setShowUpload(false)}
+                  style={{ flex:1, padding:'0.7rem', borderRadius:100,
+                           border:'1px solid var(--dash-border)', background:'white',
+                           cursor:'pointer', fontFamily:'var(--font-body)',
+                           fontSize:'0.875rem', color:'var(--gray-600)' }}>
+                  Cancel
+                </motion.button>
+                <motion.button whileHover={{y:-2, boxShadow:'var(--dash-shadow-hover)'}}
+                  whileTap={{scale:0.97}}
+                  onClick={handleUploadSubmit}
+                  disabled={!uploadFile || !uploadPatientName}
+                  style={{ flex:2, padding:'0.7rem', borderRadius:100,
+                           border:'none', background:'var(--navy)', color:'white',
+                           cursor:'pointer', fontFamily:'var(--font-body)',
+                           fontSize:'0.875rem', fontWeight:500,
+                           opacity: (!uploadFile || !uploadPatientName) ? 0.5 : 1 }}>
+                  Upload & Analyze
+                </motion.button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {actionResult && (
+          <motion.div
+            initial={{ opacity:0, scale:0.8 }}
+            animate={{ opacity:1, scale:1 }}
+            exit={{ opacity:0, scale:1.1 }}
+            style={{ position:'fixed', top:'50%', left:'50%',
+                     transform:'translate(-50%,-50%)', zIndex:300,
+                     background:'white', borderRadius:20, padding:'2rem 3rem',
+                     textAlign:'center', boxShadow:'0 32px 80px rgba(0,0,0,0.2)',
+                     pointerEvents:'none' }}
+          >
+            {actionResult === 'approved' && (
+              <>
+                <div style={{ width:56, height:56, borderRadius:'50%',
+                              background:'var(--rx-approved-bg)',
+                              display:'flex', alignItems:'center', justifyContent:'center',
+                              margin:'0 auto 1rem' }}>
+                  <CheckCircle size={28} color="var(--green)" />
+                </div>
+                <p style={{ fontFamily:'var(--font-display)', fontWeight:700,
+                            color:'var(--green)' }}>Approved!</p>
+              </>
+            )}
+            {actionResult === 'flagged' && (
+              <>
+                <div style={{ width:56, height:56, borderRadius:'50%',
+                              background:'var(--rx-flagged-bg)',
+                              display:'flex', alignItems:'center', justifyContent:'center',
+                              margin:'0 auto 1rem' }}>
+                  <Flag size={28} color="var(--rx-flagged)" />
+                </div>
+                <p style={{ fontFamily:'var(--font-display)', fontWeight:700,
+                            color:'var(--rx-flagged)' }}>Flagged!</p>
+              </>
+            )}
+            {actionResult === 'rejected' && (
+              <>
+                <div style={{ width:56, height:56, borderRadius:'50%',
+                              background:'var(--rx-rejected-bg)',
+                              display:'flex', alignItems:'center', justifyContent:'center',
+                              margin:'0 auto 1rem' }}>
+                  <XCircle size={28} color="var(--red)" />
+                </div>
+                <p style={{ fontFamily:'var(--font-display)', fontWeight:700,
+                            color:'var(--red)' }}>Rejected</p>
+              </>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  )
+}
